@@ -305,3 +305,144 @@ describe('Request: OpenJS CNA', () => {
     });
   });
 });
+
+describe('Request: GitHub helpers', () => {
+  const repo = { owner: 'nodejs', repo: 'node' };
+
+  function createFetchRequest(responder) {
+    const request = createRequest({});
+    request.calls = [];
+    request.fetch = async(url, options) => {
+      request.calls.push({ url, options });
+      return responder(url, options);
+    };
+    return request;
+  }
+
+  it('getJenkinsHeaders requires a Jenkins token', () => {
+    const request = createRequest({});
+    assert.throws(() => request.getJenkinsHeaders(), /Jenkins token/);
+    request.credentials.jenkins = 'abc';
+    assert.deepStrictEqual(request.getJenkinsHeaders(), {
+      Authorization: 'Basic abc',
+      'User-Agent': 'node-core-utils'
+    });
+  });
+
+  it('query requires a GitHub token', async() => {
+    const request = createRequest({});
+    request.credentials = {};
+    await assert.rejects(request.query('q', {}), /GitHub token/);
+  });
+
+  it('queryAll follows pagination cursors', async() => {
+    const request = createRequest({});
+    const afters = [];
+    request.query = async(query, variables) => {
+      afters.push(variables.after);
+      const first = afters.length === 1;
+      return {
+        a: {
+          b: {
+            nodes: [first ? 1 : 2],
+            pageInfo: { hasNextPage: first, endCursor: 'c1' }
+          }
+        }
+      };
+    };
+    assert.deepStrictEqual(await request.queryAll('q', { x: 1 }, ['a', 'b']), [1, 2]);
+    assert.deepStrictEqual(afters, [null, 'c1']);
+  });
+
+  it('getPullRequestFiles pages until a short batch', async() => {
+    const request = createRequest({});
+    const urls = [];
+    request.json = async(url) => {
+      urls.push(url);
+      if (urls.length === 1) {
+        return Array.from({ length: 100 }, (_, i) => ({ filename: `f${i}` }));
+      }
+      return [{ filename: 'last' }];
+    };
+    const files = [];
+    for await (const file of request.getPullRequestFiles({ ...repo, prid: 7 })) {
+      files.push(file.filename);
+    }
+    assert.strictEqual(files.length, 101);
+    assert.strictEqual(files[100], 'last');
+    assert.match(urls[1], /pulls\/7\/files\?per_page=100&page=2$/);
+  });
+
+  it('getPullRequestFiles rejects a non-array response', async() => {
+    const request = createRequest({ message: 'nope' });
+    await assert.rejects(async() => {
+      for await (const file of request.getPullRequestFiles({ ...repo, prid: 7 })) {
+        assert.ok(file);
+      }
+    }, /Unable to retrieve pull request files/);
+  });
+
+  it('listDirectory encodes the ref', async() => {
+    const request = createRequest({});
+    let requested;
+    request.json = async(url) => { requested = url; return []; };
+    await request.listDirectory({ ...repo, path: 'lib', ref: 'a/b' });
+    assert.strictEqual(requested, '/repos/nodejs/node/contents/lib?ref=a%2Fb');
+  });
+
+  it('getBranchSHA returns the sha, undefined on 404, and throws otherwise', async() => {
+    const ok = createFetchRequest(() => ({
+      ok: true, status: 200, json: async() => ({ object: { sha: 'deadbeef' } })
+    }));
+    assert.strictEqual(await ok.getBranchSHA({ ...repo, branch: 'main' }), 'deadbeef');
+    const missing = createFetchRequest(() => ({ ok: false, status: 404 }));
+    assert.strictEqual(await missing.getBranchSHA({ ...repo, branch: 'x' }), undefined);
+    const bad = createFetchRequest(() => ({ ok: false, status: 500, statusText: 'Boom' }));
+    await assert.rejects(bad.getBranchSHA({ ...repo, branch: 'x' }), /Failed to get x.*500 Boom/);
+  });
+
+  it('getFileSHA returns the sha, undefined on 404, and throws otherwise', async() => {
+    const ok = createFetchRequest(() => ({
+      ok: true, status: 200, json: async() => ({ sha: 'abc' })
+    }));
+    assert.strictEqual(await ok.getFileSHA({ ...repo, path: 'a.js', ref: 'm' }), 'abc');
+    const missing = createFetchRequest(() => ({ ok: false, status: 404 }));
+    assert.strictEqual(
+      await missing.getFileSHA({ ...repo, path: 'a.js', ref: 'm' }), undefined);
+    const bad = createFetchRequest(() => ({ ok: false, status: 403, statusText: 'No' }));
+    await assert.rejects(
+      bad.getFileSHA({ ...repo, path: 'a.js', ref: 'm' }), /Failed to get a.js.*403 No/);
+  });
+
+  it('createBranch posts the ref and reports failures', async() => {
+    const ok = createFetchRequest(() => ({ ok: true, json: async() => ({ ref: 'r' }) }));
+    assert.deepStrictEqual(await ok.createBranch({ ...repo, branch: 'b', sha: 's' }), { ref: 'r' });
+    assert.deepStrictEqual(JSON.parse(ok.calls[0].options.body),
+      { ref: 'refs/heads/b', sha: 's' });
+    const bad = createFetchRequest(() => ({ ok: false, status: 422, statusText: 'Bad' }));
+    await assert.rejects(bad.createBranch({ ...repo, branch: 'b', sha: 's' }), /Failed to create b/);
+  });
+
+  it('createOrUpdateFile base64-encodes content and reports failures', async() => {
+    const ok = createFetchRequest(() => ({ ok: true, json: async() => ({ done: true }) }));
+    const args = { ...repo, path: 'p.txt', branch: 'b', content: 'hi', message: 'm', sha: 's' };
+    assert.deepStrictEqual(await ok.createOrUpdateFile(args), { done: true });
+    assert.strictEqual(JSON.parse(ok.calls[0].options.body).content, 'aGk=');
+    const bad = createFetchRequest(() => ({
+      ok: false, status: 409, statusText: 'Conflict', text: async() => 'details'
+    }));
+    await assert.rejects(bad.createOrUpdateFile(args), /Failed to push p.txt.*409 Conflict\ndetails/);
+  });
+
+  it('dispatchWorkflow returns the response or throws with the body', async() => {
+    const res = { ok: true };
+    const ok = createFetchRequest(() => res);
+    const args = { ...repo, ref: 'main', inputs: { a: '1' } };
+    assert.strictEqual(await ok.dispatchWorkflow('w.yml', args), res);
+    assert.match(ok.calls[0].url, /workflows\/w\.yml\/dispatches$/);
+    const bad = createFetchRequest(() => ({
+      ok: false, status: 404, statusText: 'NF', text: async() => 'missing'
+    }));
+    await assert.rejects(bad.dispatchWorkflow('w.yml', args), /Failed to dispatch workflow w.yml.*404 NF\nmissing/);
+  });
+});
