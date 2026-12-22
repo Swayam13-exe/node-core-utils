@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
+import path from 'node:path';
 
 import CherryPick from '../../lib/cherry_pick.js';
 
@@ -44,5 +45,61 @@ describe('CherryPick: generateAmendedMessage', () => {
 
     const amended = await cp.generateAmendedMessage(original);
     assert.match(amended, /CVE-ID: CVE-2026-58044/);
+  });
+});
+
+describe('CherryPick: option getters', () => {
+  it('uses defaults when no options are given', () => {
+    const cp = new CherryPick(1, process.cwd(), stubCli());
+    assert.strictEqual(cp.owner, 'nodejs');
+    assert.strictEqual(cp.repo, 'node');
+    assert.strictEqual(cp.includeCVE, false);
+    assert.strictEqual(cp.promptAmend, true);
+    assert.strictEqual(cp.cveIds, null);
+    assert.strictEqual(cp.vulnCveMap, null);
+    assert.strictEqual(cp.lint, undefined);
+    assert.strictEqual(cp.skipMessagePrompt, false);
+  });
+
+  it('returns provided options', () => {
+    const vulnCveMap = new Map([['a', 'b']]);
+    const cp = new CherryPick(1, process.cwd(), stubCli(), {
+      owner: 'foo',
+      repo: 'bar',
+      lint: true,
+      includeCVE: true,
+      cveIds: ['CVE-1'],
+      vulnCveMap,
+      promptAmend: false,
+      skipMessagePrompt: true,
+      upstream: 'origin',
+      gpgSign: true
+    });
+    assert.strictEqual(cp.owner, 'foo');
+    assert.strictEqual(cp.repo, 'bar');
+    assert.strictEqual(cp.lint, true);
+    assert.strictEqual(cp.includeCVE, true);
+    assert.deepStrictEqual(cp.cveIds, ['CVE-1']);
+    assert.strictEqual(cp.vulnCveMap, vulnCveMap);
+    assert.strictEqual(cp.promptAmend, false);
+    assert.strictEqual(cp.skipMessagePrompt, true);
+    assert.strictEqual(cp.upstream, 'origin');
+    assert.strictEqual(cp.gpgSign, true);
+  });
+});
+
+describe('CherryPick: paths and no-ops', () => {
+  it('resolves pullDir under the ncu dir using the PR id', () => {
+    const cp = new CherryPick(42, process.cwd(), stubCli());
+    assert.ok(cp.ncuDir.length > 0);
+    assert.strictEqual(path.basename(cp.pullDir), '42');
+    assert.strictEqual(path.dirname(cp.pullDir), path.resolve(cp.ncuDir));
+  });
+
+  it('readyToAmend is true and the no-ops return undefined', () => {
+    const cp = new CherryPick(1, process.cwd(), stubCli());
+    assert.strictEqual(cp.readyToAmend(), true);
+    assert.strictEqual(cp.startAmending(), undefined);
+    assert.strictEqual(cp.saveCommitInfo(), undefined);
   });
 });
